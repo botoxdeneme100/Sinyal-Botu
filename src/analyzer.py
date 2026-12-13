@@ -1,39 +1,44 @@
-import numpy as np
+import time
+from datetime import datetime, timezone
 
 
-def compute_sma(values: list[float], period: int) -> np.ndarray:
-    arr = np.asarray(values, dtype=np.float64)
-    out = np.full(len(arr), np.nan, dtype=np.float64)
-    if len(arr) < period:
+def _sma(values: list[float], length: int) -> list[float | None]:
+    out: list[float | None] = [None] * len(values)
+    if len(values) < length:
         return out
-    csum = np.cumsum(np.insert(arr, 0, 0.0))
-    sma_vals = (csum[period:] - csum[:-period]) / period
-    out[period - 1 :] = sma_vals
+    window_sum = sum(values[:length])
+    out[length - 1] = window_sum / length
+    for i in range(length, len(values)):
+        window_sum += values[i] - values[i - length]
+        out[i] = window_sum / length
     return out
 
 
-def compute_ema(values: list[float], period: int) -> np.ndarray:
-    arr = np.asarray(values, dtype=np.float64)
-    out = np.full(len(arr), np.nan, dtype=np.float64)
-    if len(arr) < period:
+def _ema(values: list[float], length: int) -> list[float | None]:
+    out: list[float | None] = [None] * len(values)
+    if len(values) < length:
         return out
-    alpha = 2.0 / (period + 1.0)
-    ema_prev = float(np.mean(arr[:period]))
-    out[period - 1] = ema_prev
-    for i in range(period, len(arr)):
-        ema_prev = (arr[i] - ema_prev) * alpha + ema_prev
-        out[i] = ema_prev
+    alpha = 2.0 / (length + 1)
+    prev = sum(values[:length]) / length  # ilk değer: SMA
+    out[length - 1] = prev
+    for i in range(length, len(values)):
+        prev = alpha * values[i] + (1 - alpha) * prev
+        out[i] = prev
     return out
 
 
-def percentile_nearest_rank(values: np.ndarray, pct: float) -> float:
-    valid = values[~np.isnan(values)]
-    if len(valid) == 0:
-        return float("nan")
-    sorted_vals = np.sort(valid)
-    rank = int(np.ceil((pct / 100.0) * len(sorted_vals)))
-    idx = max(0, min(len(sorted_vals) - 1, rank - 1))
-    return float(sorted_vals[idx])
+def _percentile_linear(values: list[float], pct: float) -> float:
+    """Doğrusal enterpolasyonlu yüzdelik (pct: 0-100)."""
+    data = sorted(values)
+    if not data:
+        raise ValueError("boş veri")
+    if len(data) == 1:
+        return data[0]
+    pos = (pct / 100.0) * (len(data) - 1)
+    lo = int(pos)
+    hi = min(lo + 1, len(data) - 1)
+    frac = pos - lo
+    return data[lo] + (data[hi] - data[lo]) * frac
 
 
 def analyze_indicator(
@@ -45,97 +50,68 @@ def analyze_indicator(
     vol_pctile: float = 95.0,
     only_both_alert: bool = False,
 ) -> dict:
-    min_needed = max(ma_len + 3, lookback_1y + 2)
-    if len(candles) < min_needed:
-        raise ValueError(
-            f"Yeterli günlük mum yok: {len(candles)} bulundu, en az {min_needed} gerekli."
-        )
+    """
+    Günlük mumlar üzerinde:
+      1) Fiyatın 200 günlük hareketli ortalamayı (EMA/SMA) yukarı/aşağı kesmesi
+      2) Son günün hacminin son 1 yıllık hacimlerin vol_pctile yüzdeliğini aşması
+    kontrol eder.
+    only_both_alert=True ise sadece ikisi birlikte olunca sinyal verir.
+    """
+    # Henüz kapanmamış bugünün mumunu çıkar
+    today_start = int(time.time()) // 86400 * 86400
+    closed = [c for c in candles if int(c["open_time"]) // 1000 < today_start]
 
-    closes = [c["close"] for c in candles]
-    highs = [c["high"] for c in candles]
-    lows = [c["low"] for c in candles]
-    volumes = np.asarray([c["volume"] for c in candles], dtype=np.float64)
+    if len(closed) < ma_len + 2:
+        raise ValueError("Yetersiz bar sayısı")
 
-    ma_series = (
-        compute_ema(closes, ma_len)
-        if ma_type.upper() == "EMA"
-        else compute_sma(closes, ma_len)
-    )
+    closes = [c["close"] for c in closed]
+    highs = [c["high"] for c in closed]
+    lows = [c["low"] for c in closed]
+    volumes = [c["volume"] for c in closed]
 
-    # Son bar (-1) ve bir önceki bar (-2) üzerinden değerlendirme
-    idx = -1
-    prev_idx = -2
+    ma_func = _ema if ma_type.upper() == "EMA" else _sma
+    ma = ma_func(closes, ma_len)
 
-    close_curr = closes[idx]
-    close_prev = closes[prev_idx]
-    low_curr = lows[idx]
-    high_curr = highs[idx]
-    vol_curr = float(volumes[idx])
-    vol_prev = float(volumes[prev_idx])
-
-    ma_curr = float(ma_series[idx])
-    ma_prev = float(ma_series[prev_idx])
-
-    # Son lookback_1y barlık hacim penceresi (mevcut bar ve önceki bar için)
-    win_curr = volumes[-lookback_1y:]
-    win_prev = volumes[-lookback_1y - 1 : -1]
-
-    vol_thresh_curr = percentile_nearest_rank(win_curr, vol_pctile)
-    vol_thresh_prev = percentile_nearest_rank(win_prev, vol_pctile)
-
-    high_vol_curr = bool(vol_curr > 0 and vol_curr >= vol_thresh_curr)
-    high_vol_prev = bool(vol_prev > 0 and vol_prev >= vol_thresh_prev)
+    ma_now, ma_prev = ma[-1], ma[-2]
+    if ma_now is None or ma_prev is None:
+        raise ValueError("MA hesaplanamadı")
 
     if use_close_cross:
-        bull_cross = bool(close_prev <= ma_prev and close_curr > ma_curr)
-        bear_cross = bool(close_prev >= ma_prev and close_curr < ma_curr)
+        up_now, up_prev = closes[-1], closes[-2]
+        dn_now, dn_prev = closes[-1], closes[-2]
     else:
-        bull_cross = bool(
-            low_curr <= ma_curr and close_curr > ma_curr and close_prev <= ma_prev
-        )
-        bear_cross = bool(
-            high_curr >= ma_curr and close_curr < ma_curr and close_prev >= ma_prev
-        )
+        up_now, up_prev = highs[-1], highs[-2]
+        dn_now, dn_prev = lows[-1], lows[-2]
 
-    strong_bull = bull_cross and high_vol_curr
-    strong_bear = bear_cross and high_vol_curr
-    vol_alert_cond = high_vol_curr and (not high_vol_prev)
+    cross_up = up_prev <= ma_prev and up_now > ma_now
+    cross_down = dn_prev >= ma_prev and dn_now < ma_now
 
-    bull_alert = strong_bull if only_both_alert else bull_cross
-    bear_alert = strong_bear if only_both_alert else bear_cross
+    signal = ""
+    if cross_up:
+        signal = f"{ma_len}D {ma_type.upper()} YUKARI KESTİ"
+    elif cross_down:
+        signal = f"{ma_len}D {ma_type.upper()} AŞAĞI KESTİ"
 
-    if strong_bull:
-        signal = "GÜÇLÜ AL (200D KIRILIM + 1Y HACİM)"
-    elif strong_bear:
-        signal = "GÜÇLÜ SAT (200D KIRILIM + 1Y HACİM)"
-    elif bull_cross:
-        signal = "200D YUKARI KIRILIM"
-    elif bear_cross:
-        signal = "200D AŞAĞI KIRILIM"
-    elif vol_alert_cond:
-        signal = "1Y YÜKSEK HACİM GİRİŞİ"
+    window = volumes[-lookback_1y:]
+    vol_threshold = _percentile_linear(window, vol_pctile)
+    high_vol_1y = volumes[-1] >= vol_threshold and volumes[-1] > 0
+
+    has_cross = bool(signal)
+    if only_both_alert:
+        has_alert = has_cross and high_vol_1y
     else:
-        signal = "NÖTR"
+        has_alert = has_cross
 
-    has_alert = bool(bull_alert or bear_alert or vol_alert_cond or strong_bull or strong_bear)
-    candle_ts = candles[idx]["open_time"]
-    alert_key = f"{candle_ts}:{signal}" if has_alert else None
+    last_day = datetime.fromtimestamp(
+        int(closed[-1]["open_time"]) // 1000, tz=timezone.utc
+    ).strftime("%Y-%m-%d")
+    alert_key = f"{signal}|{last_day}|{int(high_vol_1y)}" if has_alert else ""
 
     return {
-        "signal": signal,
         "has_alert": has_alert,
         "alert_key": alert_key,
-        "candle_open_time": candle_ts,
-        "close": close_curr,
-        "ma200": ma_curr,
-        "ma_type": ma_type.upper(),
-        "ma_len": ma_len,
-        "volume_curr": vol_curr,
-        "vol_threshold_1y": vol_thresh_curr,
-        "high_vol_1y": high_vol_curr,
-        "bull_cross": bull_cross,
-        "bear_cross": bear_cross,
-        "strong_bull": strong_bull,
-        "strong_bear": strong_bear,
-        "vol_alert_cond": vol_alert_cond,
+        "signal": signal,
+        "high_vol_1y": high_vol_1y,
+        "close": closes[-1],
+        "ma200": ma_now,
     }
