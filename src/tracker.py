@@ -27,26 +27,43 @@ def save_state(state: dict) -> None:
         json.dump(state, f, ensure_ascii=False, indent=2)
 
 
-def fetch_top_symbols_cmc(api_key: str, limit: int = 50) -> list[str]:
-    """CoinMarketCap listings/latest üzerinden piyasa değerine göre ilk N sembolü döner."""
+def fetch_top_symbols_cmc(api_key: str, limit: int = 5000) -> list[str]:
+    """CoinMarketCap listings/latest üzerinden ilk N sembolü döner."""
     url = "https://pro-api.coinmarketcap.com/v1/cryptocurrency/listings/latest"
     headers = {"X-CMC_PRO_API_KEY": api_key}
-    params = {
-        "start": 1,
-        "limit": limit,
-        "convert": "USD",
-    }
-    resp = requests.get(url, headers=headers, params=params, timeout=20)
-    resp.raise_for_status()
-    items = resp.json().get("data", [])
 
-    symbols = []
-    seen = set()
-    for item in items:
-        sym = str(item.get("symbol", "")).upper().strip()
-        if sym and sym not in seen:
-            seen.add(sym)
-            symbols.append(sym)
+    symbols: list[str] = []
+    seen: set[str] = set()
+    batch_size = min(limit, 500)
+    start = 1
+
+    while len(symbols) < limit:
+        current_limit = min(batch_size, limit - len(symbols))
+        params = {
+            "start": start,
+            "limit": current_limit,
+            "convert": "USD",
+        }
+        resp = requests.get(url, headers=headers, params=params, timeout=25)
+        if resp.status_code != 200 and start > 1:
+            break
+        resp.raise_for_status()
+        items = resp.json().get("data", [])
+        if not items:
+            break
+
+        for item in items:
+            sym = str(item.get("symbol", "")).upper().strip()
+            if sym and sym not in seen:
+                seen.add(sym)
+                symbols.append(sym)
+                if len(symbols) >= limit:
+                    break
+
+        if len(items) < current_limit:
+            break
+        start += len(items)
+
     return symbols
 
 
