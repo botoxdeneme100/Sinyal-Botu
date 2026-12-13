@@ -1,73 +1,80 @@
-//@version=6
-indicator("HO 200 Günlük Kırılım + 1 Yıllık Yüksek Hacim", overlay=true, max_labels_count=500)
+import json
+import os
+import threading
+import time
 
-// --- AYARLAR ---
-maType        = input.string("EMA", "200 HO Tipi", options=["EMA", "SMA"])
-maLen         = input.int(200, "HO Periyodu", minval=1)
-useCloseCross = input.bool(true, "Kırılım İçin Kapanış Kullan (Kapalıysa Fitil/Fiyat)", tooltip="Açık: Kapanış fiyatı 200 HO'yu keser. Kapalı: High/Low 200 HO'yu test eder/keser.")
+import requests
 
-lookback1Y    = input.int(365, "1 Yıllık Hacim Penceresi (Bar)", minval=20, maxval=2000)
-volPctile     = input.float(95.0, "Yüksek Hacim Yüzdelik Eşiği (%)", minval=50.0, maxval=100.0, step=1.0, tooltip="Örn. 95 = Son penceredeki hacimlerin en yüksek %5'i içinde yer alır.")
-onlyBothAlert = input.bool(false, "Uyarılarda Hem Kırılım Hem Yüksek Hacim Şartı")
 
-showMarkers   = input.bool(true, "Grafikte Kırılım Etiketlerini Göster")
-showVolBg     = input.bool(true, "Yüksek Hacimde Hafif Arka Plan Vurgusu")
+STATE_PATH = "data/state.json"
 
-// --- 200 GÜNLÜK HAREKETLİ ORTALAMA (MTF -> 1D) ---
-maSeries = maType == "EMA" ? ta.ema(close, maLen) : ta.sma(close, maLen)
-ma200_1D = request.security(syminfo.tickerid, "1D", maSeries[barstate.isconfirmed ? 0 : 1], lookahead=barmerge.lookahead_off)
 
-plot(ma200_1D, "200D HO", color=color.new(#2962FF, 0), linewidth=2)
+def load_state() -> dict:
+    default_state = {
+        "last_alerts": {},
+        "last_run": None,
+    }
+    if not os.path.exists(STATE_PATH):
+        return default_state
+    with open(STATE_PATH, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if "last_alerts" not in data or not isinstance(data["last_alerts"], dict):
+        data["last_alerts"] = {}
+    default_state.update(data)
+    return default_state
 
-// --- 1 YILLIK HACİM ANALİZİ ---
-volThreshold1Y = ta.percentile_nearest_rank(volume, lookback1Y, volPctile)
-highVol1Y      = not na(volume) and volume > 0 and volume >= volThreshold1Y
 
-bgcolor(showVolBg and highVol1Y ? color.new(#F59E0B, 88) : na, title="1Y Yüksek Hacim Vurgusu")
+def save_state(state: dict) -> None:
+    os.makedirs(os.path.dirname(STATE_PATH), exist_ok=True)
+    with open(STATE_PATH, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
 
-// --- 200D KIRILIM MANTIĞI ---
-bullCross = useCloseCross ? ta.crossover(close, ma200_1D) : (low <= ma200_1D and close > ma200_1D and close[1] <= ma200_1D[1])
-bearCross = useCloseCross ? ta.crossunder(close, ma200_1D) : (high >= ma200_1D and close < ma200_1D and close[1] >= ma200_1D[1])
 
-strongBull = bullCross and highVol1Y
-strongBear = bearCross and highVol1Y
+def fetch_top_symbols_cmc(
+    api_key: str | None,
+    limit: int = 50000,
+    min_volume_24h: float = 0.0,
+    min_volume_change_24h: float | None = None,
+) -> list[str]:
+    """
+    CoinMarketCap'ten tüm aktif coinleri sayfalayarak çeker.
+    - limit: en fazla kaç sembol alınacağı (büyük verirsen hepsi gelir)
+    - min_volume_24h: 24s USD hacmi bu değerin altındaki coinler elenir
+    CMC başarısız olursa CoinGecko ve CryptoCompare listelerine düşer.
+    """
+    symbols: list[str] = []
+    seen: set[str] = set()
 
-// --- GÖRSEL İŞARETLER ---
-if showMarkers and bullCross
-    label.new(
-         bar_index, low,
-         strongBull ? "200D KIRILIM + 1Y HACİM" : "200D YUKARI KIRILIM",
-         style=label.style_label_up,
-         color=strongBull ? color.new(#00C853, 0) : color.new(#26A69A, 15),
-         textcolor=color.white,
-         size=size.small
-     )
+    if api_key and api_key.strip():
+        url = "https://pro-api.coinmarketcap.com/v1/cryptocurrency/listings/latest"
+        headers = {"X-CMC_PRO_API_KEY": api_key.strip()}
+        batch_size = 1000
+        start = 1
 
-if showMarkers and bearCross
-    label.new(
-         bar_index, high,
-         strongBear ? "200D KIRILIM + 1Y HACİM" : "200D AŞAĞI KIRILIM",
-         style=label.style_label_down,
-         color=strongBear ? color.new(#D50000, 0) : color.new(#EF5350, 15),
-         textcolor=color.white,
-         size=size.small
-     )
-
-// --- ALARM KOŞULLARI ---
-bullAlertCond = onlyBothAlert ? strongBull : bullCross
-bearAlertCond = onlyBothAlert ? strongBear : bearCross
-volAlertCond  = highVol1Y and not highVol1Y[1]
-
-alertcondition(bullAlertCond, title="200D Yukarı Kırılım", message="{{ticker}} ({{interval}}): 200 Günlük HO yukarı kırıldı! Fiyat: {{close}}, Hacim: {{volume}}")
-alertcondition(bearAlertCond, title="200D Aşağı Kırılım", message="{{ticker}} ({{interval}}): 200 Günlük HO aşağı kırıldı! Fiyat: {{close}}, Hacim: {{volume}}")
-alertcondition(volAlertCond, title="1 Yıllık Yüksek Hacim Girişi", message="{{ticker}} ({{interval}}): Hacim son 1 yılın yüksek hacim bölgesine girdi! Hacim: {{volume}}")
-alertcondition(strongBull or strongBear, title="200D Kırılım + 1 Yıllık Yüksek Hacim", message="{{ticker}} ({{interval}}): 200 Günlük HO kırılımı 1 YILLIK YÜKSEK HACİM ile gerçekleşti! Fiyat: {{close}}")
+        try:
+            while True:
+                params = {"start": start, "limit": batch_size, "convert": "USD"}
+                resp = requests.get(url, headers=headers, params=params, timeout=40)
+                if resp.status_code == 401:
+                    symbols = []
+                    seen = set()
+                    break
+                resp.raise_for_status()
+                items = resp.json().get("data", [])
+                if not items:
+                    break
 
                 for item in items:
                     sym = str(item.get("symbol", "")).upper().strip()
                     usd = (item.get("quote") or {}).get("USD") or {}
                     vol = usd.get("volume_24h") or 0
+                    vol_chg = usd.get("volume_change_24h")
                     if not sym or sym in seen or vol < min_volume_24h:
+                        continue
+                    # İsteğe bağlı ön eleme: 24s hacim değişimi eşiğin altındaysa atla
+                    if min_volume_change_24h is not None and (
+                        vol_chg is None or vol_chg < min_volume_change_24h
+                    ):
                         continue
                     seen.add(sym)
                     symbols.append(sym)
