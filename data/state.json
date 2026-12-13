@@ -1,8 +1,9 @@
 {
+  "last_alerts": {},
+  "last_run": "2026-12-13 10:36 UTC",
   "last_alert_key": null,
   "last_signal": "NÖTR",
   "last_price": null,
   "last_ma200": null,
-  "last_vol_threshold": null,
-  "last_run": null
+  "last_vol_threshold": null
 }
