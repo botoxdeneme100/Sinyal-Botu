@@ -1,6 +1,7 @@
 import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
+
 from tracker import load_state, save_state, fetch_top_symbols_cmc, fetch_daily_ohlcv
 from analyzer import analyze_indicator
 from reporter import send_telegram_message
@@ -28,18 +29,24 @@ def main() -> None:
     token = os.environ["TELEGRAM_BOT_TOKEN"]
     chat_id = os.environ["TELEGRAM_CHAT_ID"]
 
-    top_n = int(os.environ.get("CMC_TOP_N", "5000"))
+    top_n = int(os.environ.get("CMC_TOP_N", "50000"))
+    min_volume = float(os.environ.get("MIN_VOLUME_24H", "100000"))
+    workers = int(os.environ.get("MAX_WORKERS", "4"))
     send_heartbeat = os.environ.get("SEND_HEARTBEAT", "false").lower() == "true"
 
     state = load_state()
     last_alerts: dict = state.get("last_alerts", {})
 
-    symbols = fetch_top_symbols_cmc(api_key=cmc_api_key, limit=top_n)
+    symbols = fetch_top_symbols_cmc(
+        api_key=cmc_api_key,
+        limit=top_n,
+        min_volume_24h=min_volume,
+    )
     new_alerts = []
     scanned_count = 0
     errors_count = 0
 
-    with ThreadPoolExecutor(max_workers=8) as executor:
+    with ThreadPoolExecutor(max_workers=workers) as executor:
         futures = [executor.submit(_evaluate_symbol, sym) for sym in symbols]
         for fut in as_completed(futures):
             sym, res, ok = fut.result()
@@ -58,7 +65,7 @@ def main() -> None:
     if new_alerts:
         lines = [
             f"🚨 <b>200D HO + 1Y HACİM SİNYALLERİ ({len(new_alerts)} Coin)</b>",
-            f"<b>Hedef Kapsam:</b> İlk {len(symbols)} kripto ({scanned_count} analiz edildi)\n",
+            f"<b>Kapsam:</b> {len(symbols)} kripto (24s hacim ≥ ${min_volume:,.0f}), {scanned_count} analiz edildi\n",
         ]
         for sym, res in new_alerts[:30]:
             vol_tag = " | <b>1Y HACİM</b>" if res["high_vol_1y"] else ""
@@ -74,8 +81,8 @@ def main() -> None:
     elif send_heartbeat or is_first_run:
         msg = (
             f"📡 <b>KRİPTO TARAMA RAPORU</b>\n"
-            f"<b>Liste Boyutu:</b> {len(symbols)} kripto (Hedef: {top_n})\n"
-            f"<b>Başarılı Analiz:</b> {scanned_count} coin (Veri/Yetersiz bar: {errors_count})\n"
+            f"<b>Liste Boyutu:</b> {len(symbols)} kripto (min 24s hacim: ${min_volume:,.0f})\n"
+            f"<b>Başarılı Analiz:</b> {scanned_count} coin (Veri yok/hata: {errors_count})\n"
             f"<b>Yeni Sinyal:</b> Yok\n"
             f"<b>Zaman:</b> {now_str}"
         )
