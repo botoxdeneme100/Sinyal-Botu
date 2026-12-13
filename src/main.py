@@ -1,117 +1,100 @@
-import time
+import os
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 
-
-def _sma(values: list[float], length: int) -> list[float | None]:
-    out: list[float | None] = [None] * len(values)
-    if len(values) < length:
-        return out
-    window_sum = sum(values[:length])
-    out[length - 1] = window_sum / length
-    for i in range(length, len(values)):
-        window_sum += values[i] - values[i - length]
-        out[i] = window_sum / length
-    return out
+from tracker import load_state, save_state, fetch_top_symbols_cmc, fetch_daily_ohlcv
+from analyzer import analyze_indicator
+from reporter import send_telegram_message
 
 
-def _ema(values: list[float], length: int) -> list[float | None]:
-    out: list[float | None] = [None] * len(values)
-    if len(values) < length:
-        return out
-    alpha = 2.0 / (length + 1)
-    prev = sum(values[:length]) / length  # ilk değer: SMA
-    out[length - 1] = prev
-    for i in range(length, len(values)):
-        prev = alpha * values[i] + (1 - alpha) * prev
-        out[i] = prev
-    return out
+def _evaluate_symbol(sym: str) -> tuple[str, dict | None, bool]:
+    try:
+        candles = fetch_daily_ohlcv(symbol=sym, limit=450)
+        res = analyze_indicator(
+            candles=candles,
+            ma_type="EMA",
+            ma_len=200,
+            use_close_cross=True,
+            lookback_1y=365,
+            vol_pctile=100.0,
+            only_both_alert=True,
+        )
+        return sym, res, True
+    except Exception:
+        return sym, None, False
 
 
-def _percentile_linear(values: list[float], pct: float) -> float:
-    """Doğrusal enterpolasyonlu yüzdelik (pct: 0-100)."""
-    data = sorted(values)
-    if not data:
-        raise ValueError("boş veri")
-    if len(data) == 1:
-        return data[0]
-    pos = (pct / 100.0) * (len(data) - 1)
-    lo = int(pos)
-    hi = min(lo + 1, len(data) - 1)
-    frac = pos - lo
-    return data[lo] + (data[hi] - data[lo]) * frac
+def main() -> None:
+    cmc_api_key = os.environ["CMC_API_KEY"]
+    token = os.environ["TELEGRAM_BOT_TOKEN"]
+    chat_id = os.environ["TELEGRAM_CHAT_ID"]
+
+    top_n = int(os.environ.get("CMC_TOP_N", "50000"))
+    min_volume = float(os.environ.get("MIN_VOLUME_24H", "0"))
+    chg_raw = os.environ.get("MIN_VOLUME_CHANGE_24H", "").strip()
+    min_vol_change = float(chg_raw) if chg_raw else None
+    workers = int(os.environ.get("MAX_WORKERS", "4"))
+    send_heartbeat = os.environ.get("SEND_HEARTBEAT", "false").lower() == "true"
+
+    state = load_state()
+    last_alerts: dict = state.get("last_alerts", {})
+
+    symbols = fetch_top_symbols_cmc(
+        api_key=cmc_api_key,
+        limit=top_n,
+        min_volume_24h=min_volume,
+        min_volume_change_24h=min_vol_change,
+    )
+    new_alerts = []
+    scanned_count = 0
+    errors_count = 0
+
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = [executor.submit(_evaluate_symbol, sym) for sym in symbols]
+        for fut in as_completed(futures):
+            sym, res, ok = fut.result()
+            if not ok or res is None:
+                errors_count += 1
+                continue
+
+            scanned_count += 1
+            if res["has_alert"] and last_alerts.get(sym) != res["alert_key"]:
+                last_alerts[sym] = res["alert_key"]
+                new_alerts.append((sym, res))
+
+    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    is_first_run = state.get("last_run") is None
+
+    if new_alerts:
+        lines = [
+            f"🚨 <b>200D HO + 1Y HACİM SİNYALLERİ ({len(new_alerts)} Coin)</b>",
+            f"<b>Kapsam:</b> {len(symbols)} kripto (24s hacim ≥ ${min_volume:,.0f}), {scanned_count} analiz edildi\n",
+        ]
+        for sym, res in new_alerts[:30]:
+            vol_tag = " | <b>1Y HACİM</b>" if res["high_vol_1y"] else ""
+            lines.append(
+                f"• <b>{sym}</b>: <b>{res['signal']}</b>{vol_tag}\n"
+                f"  Fiyat: ${res['close']:,.4f} | 200D EMA: ${res['ma200']:,.4f}"
+            )
+        if len(new_alerts) > 30:
+            lines.append(f"\n<i>+{len(new_alerts) - 30} sinyal daha var.</i>")
+        lines.append(f"\n<b>Zaman:</b> {now_str}")
+        send_telegram_message(token=token, chat_id=chat_id, text="\n".join(lines))
+
+    elif send_heartbeat or is_first_run:
+        msg = (
+            f"📡 <b>KRİPTO TARAMA RAPORU</b>\n"
+            f"<b>Liste Boyutu:</b> {len(symbols)} kripto (min 24s hacim: ${min_volume:,.0f})\n"
+            f"<b>Başarılı Analiz:</b> {scanned_count} coin (Veri yok/hata: {errors_count})\n"
+            f"<b>Yeni Sinyal:</b> Yok\n"
+            f"<b>Zaman:</b> {now_str}"
+        )
+        send_telegram_message(token=token, chat_id=chat_id, text=msg)
+
+    state["last_alerts"] = last_alerts
+    state["last_run"] = now_str
+    save_state(state)
 
 
-def analyze_indicator(
-    candles: list[dict],
-    ma_type: str = "EMA",
-    ma_len: int = 200,
-    use_close_cross: bool = True,
-    lookback_1y: int = 365,
-    vol_pctile: float = 95.0,
-    only_both_alert: bool = False,
-) -> dict:
-    """
-    Günlük mumlar üzerinde:
-      1) Fiyatın 200 günlük hareketli ortalamayı (EMA/SMA) yukarı/aşağı kesmesi
-      2) Son günün hacminin son 1 yıllık hacimlerin vol_pctile yüzdeliğini aşması
-    kontrol eder.
-    only_both_alert=True ise sadece ikisi birlikte olunca sinyal verir.
-    """
-    # Henüz kapanmamış bugünün mumunu çıkar
-    today_start = int(time.time()) // 86400 * 86400
-    closed = [c for c in candles if int(c["open_time"]) // 1000 < today_start]
-
-    if len(closed) < ma_len + 2:
-        raise ValueError("Yetersiz bar sayısı")
-
-    closes = [c["close"] for c in closed]
-    highs = [c["high"] for c in closed]
-    lows = [c["low"] for c in closed]
-    volumes = [c["volume"] for c in closed]
-
-    ma_func = _ema if ma_type.upper() == "EMA" else _sma
-    ma = ma_func(closes, ma_len)
-
-    ma_now, ma_prev = ma[-1], ma[-2]
-    if ma_now is None or ma_prev is None:
-        raise ValueError("MA hesaplanamadı")
-
-    if use_close_cross:
-        up_now, up_prev = closes[-1], closes[-2]
-        dn_now, dn_prev = closes[-1], closes[-2]
-    else:
-        up_now, up_prev = highs[-1], highs[-2]
-        dn_now, dn_prev = lows[-1], lows[-2]
-
-    cross_up = up_prev <= ma_prev and up_now > ma_now
-    cross_down = dn_prev >= ma_prev and dn_now < ma_now
-
-    signal = ""
-    if cross_up:
-        signal = f"{ma_len}D {ma_type.upper()} YUKARI KESTİ"
-    elif cross_down:
-        signal = f"{ma_len}D {ma_type.upper()} AŞAĞI KESTİ"
-
-    window = volumes[-lookback_1y:]
-    vol_threshold = _percentile_linear(window, vol_pctile)
-    high_vol_1y = volumes[-1] >= vol_threshold and volumes[-1] > 0
-
-    has_cross = bool(signal)
-    if only_both_alert:
-        has_alert = has_cross and high_vol_1y
-    else:
-        has_alert = has_cross
-
-    last_day = datetime.fromtimestamp(
-        int(closed[-1]["open_time"]) // 1000, tz=timezone.utc
-    ).strftime("%Y-%m-%d")
-    alert_key = f"{signal}|{last_day}|{int(high_vol_1y)}" if has_alert else ""
-
-    return {
-        "has_alert": has_alert,
-        "alert_key": alert_key,
-        "signal": signal,
-        "high_vol_1y": high_vol_1y,
-        "close": closes[-1],
-        "ma200": ma_now,
-    }
+if __name__ == "__main__":
+    main()
