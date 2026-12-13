@@ -1,60 +1,77 @@
 import os
 from datetime import datetime, timezone
-from tracker import load_state, save_state, fetch_daily_ohlcv
+from tracker import load_state, save_state, fetch_top_symbols_cmc, fetch_daily_ohlcv
 from analyzer import analyze_indicator
 from reporter import send_telegram_message
 
 
 def main() -> None:
-    symbol = "BTCUSDT"
+    cmc_api_key = os.environ["CMC_API_KEY"]
     token = os.environ["TELEGRAM_BOT_TOKEN"]
     chat_id = os.environ["TELEGRAM_CHAT_ID"]
 
-    # İsteğe bağlı durum raporu: sadece alarm olduğunda değil,
-    # ilk kurulum testinde veya SEND_HEARTBEAT=true iken de durum mesajı atar.
+    top_n = int(os.environ.get("CMC_TOP_N", "50"))
     send_heartbeat = os.environ.get("SEND_HEARTBEAT", "false").lower() == "true"
 
     state = load_state()
-    candles = fetch_daily_ohlcv(symbol=symbol, limit=450)
+    last_alerts: dict = state.get("last_alerts", {})
 
-    result = analyze_indicator(
-        candles=candles,
-        ma_type="EMA",
-        ma_len=200,
-        use_close_cross=True,
-        lookback_1y=365,
-        vol_pctile=95.0,
-        only_both_alert=False,
-    )
+    symbols = fetch_top_symbols_cmc(api_key=cmc_api_key, limit=top_n)
+    new_alerts = []
+    scanned_count = 0
+    errors_count = 0
+
+    for sym in symbols:
+        try:
+            candles = fetch_daily_ohlcv(symbol=sym, limit=450)
+            res = analyze_indicator(
+                candles=candles,
+                ma_type="EMA",
+                ma_len=200,
+                use_close_cross=True,
+                lookback_1y=365,
+                vol_pctile=95.0,
+                only_both_alert=False,
+            )
+            scanned_count += 1
+
+            if res["has_alert"] and last_alerts.get(sym) != res["alert_key"]:
+                last_alerts[sym] = res["alert_key"]
+                new_alerts.append((sym, res))
+        except Exception:
+            errors_count += 1
+            continue
 
     now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    is_new_alert = result["has_alert"] and (result["alert_key"] != state.get("last_alert_key"))
-    should_notify = is_new_alert or send_heartbeat or (state.get("last_run") is None)
+    is_first_run = state.get("last_run") is None
 
-    if should_notify:
-        vol_status = "EVET (1Y Yüksek Hacim)" if result["high_vol_1y"] else "HAYIR"
-        header = "🚨 <b>200D HO + 1Y HACİM SİNYALİ</b>" if is_new_alert else "📡 <b>200D HO + 1Y HACİM DURUM RAPORU</b>"
+    if new_alerts:
+        lines = [
+            f"🚨 <b>200D HO + 1Y HACİM SİNYALLERİ ({len(new_alerts)} Coin)</b>",
+            f"<b>Taranan:</b> İlk {top_n} kripto ({scanned_count} başarılı)\n",
+        ]
+        for sym, res in new_alerts[:25]:
+            vol_tag = " | <b>1Y HACİM</b>" if res["high_vol_1y"] else ""
+            lines.append(
+                f"• <b>{sym}</b>: <b>{res['signal']}</b>{vol_tag}\n"
+                f"  Fiyat: ${res['close']:,.4f} | 200D EMA: ${res['ma200']:,.4f}"
+            )
+        if len(new_alerts) > 25:
+            lines.append(f"\n<i>+{len(new_alerts) - 25} sinyal daha var.</i>")
+        lines.append(f"\n<b>Zaman:</b> {now_str}")
+        send_telegram_message(token=token, chat_id=chat_id, text="\n".join(lines))
 
-        message = (
-            f"{header}\n"
-            f"<b>Parite:</b> {symbol} (1D)\n"
-            f"<b>Kapanış Fiyatı:</b> ${result['close']:,.2f}\n"
-            f"<b>200D {result['ma_type']}:</b> ${result['ma200']:,.2f}\n"
-            f"<b>Günlük Hacim:</b> {result['volume_curr']:,.2f}\n"
-            f"<b>1Y Hacim Eşiği (%95):</b> {result['vol_threshold_1y']:,.2f}\n"
-            f"<b>1Y Yüksek Hacim:</b> {vol_status}\n"
-            f"<b>Sinyal:</b> <b>{result['signal']}</b>\n"
+    elif send_heartbeat or is_first_run:
+        msg = (
+            f"📡 <b>TÜM KRİPTOLAR TARAMA RAPORU</b>\n"
+            f"<b>Kapsam:</b> İlk {top_n} kripto\n"
+            f"<b>Başarılı Analiz:</b> {scanned_count} coin (Hata/Eksik veri: {errors_count})\n"
+            f"<b>Yeni Sinyal:</b> Yok\n"
             f"<b>Zaman:</b> {now_str}"
         )
-        send_telegram_message(token=token, chat_id=chat_id, text=message)
+        send_telegram_message(token=token, chat_id=chat_id, text=msg)
 
-    if is_new_alert:
-        state["last_alert_key"] = result["alert_key"]
-
-    state["last_signal"] = result["signal"]
-    state["last_price"] = result["close"]
-    state["last_ma200"] = round(result["ma200"], 4)
-    state["last_vol_threshold"] = round(result["vol_threshold_1y"], 4)
+    state["last_alerts"] = last_alerts
     state["last_run"] = now_str
     save_state(state)
 
