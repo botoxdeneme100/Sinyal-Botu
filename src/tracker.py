@@ -27,42 +27,111 @@ def save_state(state: dict) -> None:
         json.dump(state, f, ensure_ascii=False, indent=2)
 
 
-def fetch_top_symbols_cmc(api_key: str, limit: int = 5000) -> list[str]:
-    """CoinMarketCap listings/latest üzerinden ilk N sembolü döner."""
-    url = "https://pro-api.coinmarketcap.com/v1/cryptocurrency/listings/latest"
-    headers = {"X-CMC_PRO_API_KEY": api_key}
-
+def fetch_top_symbols_cmc(api_key: str | None, limit: int = 5000) -> list[str]:
+    """Önce CoinMarketCap üzerinden listeyi dener; 401/hata olursa ücretsiz genel listelere geçer."""
     symbols: list[str] = []
     seen: set[str] = set()
-    batch_size = min(limit, 500)
-    start = 1
 
-    while len(symbols) < limit:
-        current_limit = min(batch_size, limit - len(symbols))
-        params = {
-            "start": start,
-            "limit": current_limit,
-            "convert": "USD",
-        }
-        resp = requests.get(url, headers=headers, params=params, timeout=25)
-        if resp.status_code != 200 and start > 1:
-            break
-        resp.raise_for_status()
-        items = resp.json().get("data", [])
-        if not items:
-            break
+    if api_key and api_key.strip():
+        url = "https://pro-api.coinmarketcap.com/v1/cryptocurrency/listings/latest"
+        headers = {"X-CMC_PRO_API_KEY": api_key.strip()}
+        batch_size = min(limit, 500)
+        start = 1
 
-        for item in items:
-            sym = str(item.get("symbol", "")).upper().strip()
-            if sym and sym not in seen:
-                seen.add(sym)
-                symbols.append(sym)
-                if len(symbols) >= limit:
+        try:
+            while len(symbols) < limit:
+                current_limit = min(batch_size, limit - len(symbols))
+                params = {
+                    "start": start,
+                    "limit": current_limit,
+                    "convert": "USD",
+                }
+                resp = requests.get(url, headers=headers, params=params, timeout=25)
+                if resp.status_code == 401:
+                    symbols = []
+                    seen = set()
+                    break
+                resp.raise_for_status()
+                items = resp.json().get("data", [])
+                if not items:
                     break
 
-        if len(items) < current_limit:
+                for item in items:
+                    sym = str(item.get("symbol", "")).upper().strip()
+                    if sym and sym not in seen:
+                        seen.add(sym)
+                        symbols.append(sym)
+                        if len(symbols) >= limit:
+                            break
+
+                if len(items) < current_limit:
+                    break
+                start += len(items)
+
+            if symbols:
+                return symbols
+        except requests.RequestException:
+            symbols = []
+            seen = set()
+
+    # 1. Yedek: CoinGecko markets listesi (sayfa başı 250 coin)
+    cg_url = "https://api.coingecko.com/api/v3/coins/markets"
+    per_page = 250
+    max_pages = max(1, (limit + per_page - 1) // per_page)
+
+    for page in range(1, max_pages + 1):
+        try:
+            resp = requests.get(
+                cg_url,
+                params={
+                    "vs_currency": "usd",
+                    "order": "market_cap_desc",
+                    "per_page": per_page,
+                    "page": page,
+                    "sparkline": "false",
+                },
+                timeout=20,
+            )
+            if resp.status_code == 429:
+                break
+            resp.raise_for_status()
+            rows = resp.json()
+            if not rows:
+                break
+
+            for row in rows:
+                sym = str(row.get("symbol", "")).upper().strip()
+                if sym and sym not in seen:
+                    seen.add(sym)
+                    symbols.append(sym)
+                    if len(symbols) >= limit:
+                        return symbols
+        except requests.RequestException:
             break
-        start += len(items)
+
+    # 2. Yedek: CryptoCompare genel coin listesi (5000 sembol tamamlama)
+    if len(symbols) < limit:
+        try:
+            cc_resp = requests.get(
+                "https://min-api.cryptocompare.com/data/all/coinlist",
+                params={"summary": "true"},
+                timeout=25,
+            )
+            cc_resp.raise_for_status()
+            data_map = cc_resp.json().get("Data", {})
+            ranked = sorted(
+                data_map.values(),
+                key=lambda x: int(x.get("SortOrder", 999999)),
+            )
+            for item in ranked:
+                sym = str(item.get("Symbol", "")).upper().strip()
+                if sym and sym not in seen:
+                    seen.add(sym)
+                    symbols.append(sym)
+                    if len(symbols) >= limit:
+                        break
+        except requests.RequestException:
+            pass
 
     return symbols
 
